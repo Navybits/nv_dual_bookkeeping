@@ -449,48 +449,69 @@ class NvSyncEngine(models.AbstractModel):
             terms.with_context(skip_invoice_sync=True).write({'account_id': target.id})
 
     def _align_tax_lines(self, source_move, mirror_move, official_co):
-        """Invoices / bills: each tax line of the mirror takes the amount of
-        the source's tax line (same tax, same account code). The mirror is
-        built from the invoice lines and Odoo computes its taxes: a tax amount
-        edited by hand on the source (e.g. a bill's VAT set to the supplier's
-        12.00 instead of the computed 12.14) was computed again in the mirror,
-        so its total and its payable line differed.
+        """Invoices / bills: the tax lines and the due (receivable / payable)
+        lines of the mirror take the amounts of the source's: balance, amount
+        in currency and second currency amount. The mirror is built from the
+        invoice lines and Odoo computes its taxes: a tax edited by hand on the
+        source (e.g. a bill's VAT set to the supplier's 12.00 instead of the
+        computed 12.14, in the Debit / second currency columns) was computed
+        again in the mirror, so its total and its payable line differed.
 
-        Written on the move, as a user edits a tax line on a draft: Odoo keeps
-        an edited tax line and the due lines follow it. Only when the tax lines
-        pair one to one (else left as Odoo computed them)."""
+        The product lines are the same, so copying both kinds of lines keeps
+        the mirror balanced, as its source is. Written without the invoice
+        sync (it would compute them again). Only when the tax lines pair one
+        to one (same tax, same account code) and the due lines are as many;
+        otherwise the mirror keeps the amounts Odoo computed."""
         if not source_move.is_invoice(include_receipts=True) or mirror_move.state != 'draft':
             return
+        source = source_move.sudo()
 
         def key(line, tax):
             return (tax.name, round(tax.amount, 4), tax.amount_type,
                     line.account_id.with_company(line.company_id).code)
 
-        source_lines = source_move.sudo().line_ids.filtered('tax_repartition_line_id')
-        mirror_lines = mirror_move.line_ids.filtered('tax_repartition_line_id')
-        if not source_lines or len(source_lines) != len(mirror_lines):
+        source_taxes = source.line_ids.filtered('tax_repartition_line_id')
+        mirror_taxes = mirror_move.line_ids.filtered('tax_repartition_line_id')
+        if not source_taxes or len(source_taxes) != len(mirror_taxes):
             return
         mirror_by_key = {}
-        for line in mirror_lines:
+        for line in mirror_taxes:
             mirror_by_key.setdefault(key(line, line.tax_line_id), []).append(line)
-        source_by_key = {}
-        for line in source_lines:
+        pairs = []
+        for line in source_taxes:
             tax = self._get_mirror_taxes(line.tax_line_id, official_co)
-            source_by_key.setdefault(key(line, tax), []).append(line)
-        if set(source_by_key) != set(mirror_by_key) or any(
-                len(source_by_key[k]) != 1 or len(mirror_by_key[k]) != 1 for k in source_by_key):
+            candidates = mirror_by_key.get(key(line, tax), [])
+            if len(candidates) != 1:
+                return
+            pairs.append((line, candidates[0]))
+        if len({mirror_line.id for __, mirror_line in pairs}) != len(pairs):
             return
-        currency = mirror_move.currency_id
-        updates = []
-        for k, (source_line,) in source_by_key.items():
-            mirror_line = mirror_by_key[k][0]
-            if currency.compare_amounts(source_line.amount_currency, mirror_line.amount_currency):
-                updates.append(Command.update(mirror_line.id, {'amount_currency': source_line.amount_currency}))
-        if updates:
-            mirror_move.write({'line_ids': updates})
-            _logger.info(
-                "nv_dual_bookkeeping: tax amounts of %s copied to its mirror (edited by hand).",
-                source_move.name)
+        order = lambda l: (l.date_maturity or fields.Date.today(), l.id)  # noqa: E731
+        source_terms = source.line_ids.filtered(lambda l: l.display_type == 'payment_term').sorted(order)
+        mirror_terms = mirror_move.line_ids.filtered(lambda l: l.display_type == 'payment_term').sorted(order)
+        if len(source_terms) != len(mirror_terms):
+            return
+        pairs += list(zip(source_terms, mirror_terms))
+
+        names = ['balance', 'amount_currency']
+        if 'second_currency_amount' in source.line_ids._fields:
+            names.append('second_currency_amount')
+        currency = official_co.currency_id
+        changes = []
+        for source_line, mirror_line in pairs:
+            vals = {name: source_line[name] for name in names
+                    if currency.compare_amounts(source_line[name], mirror_line[name])}
+            if vals:
+                changes.append((mirror_line, vals))
+        if not changes or not any(
+                currency.compare_amounts(s[n], m[n]) for s, m in pairs[:len(source_taxes)] for n in names):
+            return  # the taxes are the same: nothing was edited by hand
+        mirror_move.with_context(skip_invoice_sync=True, check_move_validity=False).write({
+            'line_ids': [Command.update(line.id, vals) for line, vals in changes],
+        })
+        _logger.info(
+            "nv_dual_bookkeeping: tax amounts of %s (edited by hand) copied to its mirror.",
+            source_move.name)
 
     def _post_mirror(self, mirror_move):
         """Payment mirrors are always posted; other mirrors when "Auto-post
