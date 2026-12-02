@@ -1189,6 +1189,113 @@ class NvSyncEngine(models.AbstractModel):
             results.setdefault(source.name, [0, 0])[1] += max(added, 0)
         return {name: tuple(counts) for name, counts in results.items()}
 
+    @api.model
+    def repair_match_amounts(self, source_moves):
+        """Make the matches of the mirrors of source_moves (posted Official
+        documents of an operating company) exactly those of the documents:
+        each match copies one match of the operating company, between the
+        copies of the same two lines, for the same amount.
+
+        Copies made before the amounts were copied could pay a whole line
+        that a payment paid only part of (its other payment then found
+        nothing left), and leave the payment's other copies unmade.
+
+        1. for every match of these documents: its copy is kept when it has
+           the same amount, removed otherwise; copies of no match (between
+           two mirrors) are removed. All documents first, so that what one
+           removes is free for the copies of the others;
+        2. the missing copies are made, for exactly the matched amount - of
+           these documents and of the other documents of the removed copies.
+
+        Only matches in the official company change: no entry, no number, and
+        the documents are never changed. Copies that still cannot be made
+        (a line taken by a document not given) are reported.
+
+        :return: {source id: {'removed': n, 'added': n, 'not_copied': [text]}}
+        """
+        Partial = self.env['account.partial.reconcile'].sudo()
+        Move = self.env['account.move'].sudo()
+        results = {}
+        plans = []  # (source, mirror, official_co)
+        to_resync = Move
+
+        def official_match(partial):
+            moves = partial.debit_move_id.move_id | partial.credit_move_id.move_id
+            return all(m.is_official and not m.is_mirror for m in moves)
+
+        # 1. remove the copies with another amount and the copies of nothing
+        for source in source_moves.sudo().filtered(lambda m: not m.is_mirror and m.state == 'posted'):
+            official_co = source.company_id.official_company_id
+            mirror = official_co and self._find_mirror_move(source, official_co)
+            if not mirror:
+                continue
+            currency = official_co.currency_id
+            keep = wrong = Partial
+            for partial in (source.line_ids.matched_debit_ids | source.line_ids.matched_credit_ids):
+                if not official_match(partial):
+                    continue
+                debit_line, credit_line = partial.debit_move_id, partial.credit_move_id
+                debit_mirror = self._find_mirror_move(debit_line.move_id, official_co)
+                credit_mirror = self._find_mirror_move(credit_line.move_id, official_co)
+                if not debit_mirror or not credit_mirror:
+                    continue
+                copies = Partial.search([
+                    ('debit_move_id', 'in', self._mirror_lines_of(debit_line, debit_mirror, official_co).ids),
+                    ('credit_move_id', 'in', self._mirror_lines_of(credit_line, credit_mirror, official_co).ids),
+                ])
+                if copies and (partial.company_currency_id != currency or currency.compare_amounts(
+                        sum(copies.mapped('amount')), partial.amount) == 0):
+                    # another currency in the Official Books: amounts not compared
+                    keep |= copies
+                else:
+                    wrong |= copies
+            mirror_partials = mirror.line_ids.matched_debit_ids | mirror.line_ids.matched_credit_ids
+            extra = (mirror_partials - keep - wrong).filtered(
+                lambda p: p.debit_move_id.move_id.is_mirror and p.credit_move_id.move_id.is_mirror)
+            remove = wrong | extra
+            # the other documents of the removed copies are copied again too
+            to_resync |= Move.search([
+                ('nv_mirror_move_id', 'in', (remove.debit_move_id.move_id | remove.credit_move_id.move_id).ids)])
+            results[source.id] = {'removed': len(remove), 'added': 0, 'not_copied': []}
+            plans.append((source, mirror, official_co))
+            remove.unlink()
+
+        # 2. copy the missing matches, for exactly the matched amounts
+        sources = {source for source, __, __ in plans}
+        for source in list(sources) + [m for m in to_resync if m not in sources]:
+            official_co = source.company_id.official_company_id
+            mirror = self._find_mirror_move(source, official_co)
+            if not mirror:
+                continue
+            lines = mirror.line_ids
+            before = len(lines.matched_debit_ids | lines.matched_credit_ids)
+            self._sync_existing_reconciliations(source, mirror, official_co)
+            lines.invalidate_recordset(['matched_debit_ids', 'matched_credit_ids', 'amount_residual'])
+            added = len(lines.matched_debit_ids | lines.matched_credit_ids) - before
+            if source.id in results:
+                results[source.id]['added'] += max(added, 0)
+
+        # 3. what still differs: a line taken by a document not given
+        for source, mirror, official_co in plans:
+            for partial in (source.line_ids.matched_debit_ids | source.line_ids.matched_credit_ids):
+                if not official_match(partial):
+                    continue
+                debit_line, credit_line = partial.debit_move_id, partial.credit_move_id
+                debit_mirror = self._find_mirror_move(debit_line.move_id, official_co)
+                credit_mirror = self._find_mirror_move(credit_line.move_id, official_co)
+                if not debit_mirror or not credit_mirror:
+                    continue
+                copies = Partial.search([
+                    ('debit_move_id', 'in', self._mirror_lines_of(debit_line, debit_mirror, official_co).ids),
+                    ('credit_move_id', 'in', self._mirror_lines_of(credit_line, credit_mirror, official_co).ids),
+                ])
+                if partial.company_currency_id == official_co.currency_id and                         official_co.currency_id.compare_amounts(sum(copies.mapped('amount')), partial.amount):
+                    results[source.id]['not_copied'].append(_(
+                        "%(debit)s / %(credit)s: %(amount)s matched, %(copied)s in the Official Books",
+                        debit=debit_line.move_id.name, credit=credit_line.move_id.name,
+                        amount=partial.amount, copied=sum(copies.mapped('amount'))))
+        return results
+
     def _get_reconcilable_line(self, move, want_debit=True):
         """
         Return the first unreconciled receivable/payable line in move.
@@ -1581,9 +1688,15 @@ class NvSyncEngine(models.AbstractModel):
           payment memo) and missing reconciliations;
         - 'rewrite': the mirror is rewritten from its source as on a repost
           (reset, lines and header rewritten, same number, posted again,
-          reconciliations redone), or created when it is missing.
+          reconciliations redone), or created when it is missing;
+        - 'matches': the matches of the mirror are redone with the amounts of
+          the source's matches (repair_match_amounts), then the light repair.
+          The wizard redoes the matches of all ticked documents together
+          first and passes matches_done=True.
         """
         source = source.sudo()
+        if fix == 'matches' and not self.env.context.get('matches_done'):
+            self.repair_match_amounts(source)
         if fix == 'rewrite':
             if source.nv_mirror_move_id:
                 source.nv_mirror_outdated = True

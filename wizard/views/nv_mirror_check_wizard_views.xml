@@ -59,6 +59,9 @@
                 </div>
                 <div class="text-muted mb-2" invisible="not checked or not doc_ids">
                     <strong>Light</strong>: fixed in place, the mirror stays posted.
+                    <strong>Fix Matches</strong>: only the matches (reconciliations) of
+                    the mirror are redone, each for exactly the amount matched in the
+                    document; the mirror stays posted. All ticked rows are redone together.
                     <strong>Rewrite</strong>: the mirror is reset, rebuilt from the
                     document (same number) and posted again; its reconciliations are
                     redone. Rewrites are not ticked by default. The document itself
@@ -73,7 +76,7 @@
                                readonly="fix == 'cannot' or state == 'fixed'"/>
                         <field name="source_move_id"/>
                         <field name="mirror_move_id"/>
-                        <field name="difference_count"/>
+                        <field name="difference_count" string="Differences"/>
                         <field name="fix"/>
                         <field name="reason" optional="show"/>
                         <field name="state"/>
@@ -87,7 +90,7 @@
                     <button name="action_fix" type="object" string="Fix Ticked Documents"
                             class="btn-primary" invisible="not selected_count"
                             groups="nv_dual_bookkeeping.group_mirror_repair"
-                            confirm="Fix the ticked mirrors? Light fixes change them in place; rewritten mirrors are reset, rebuilt from their document and posted again."/>
+                            confirm="Fix the ticked mirrors? Light fixes and Fix Matches change them in place; rewritten mirrors are reset, rebuilt from their document and posted again."/>
                     <button name="action_check" type="object" string="Compare Again"
                             class="btn-secondary" invisible="not checked"/>
                     <button string="Close" class="btn-secondary" special="cancel"/>

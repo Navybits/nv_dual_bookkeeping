@@ -253,7 +253,7 @@ class NvMirrorChecker(models.AbstractModel):
         actual = counterparts(mirror).filtered('is_mirror')
         if expected != actual:
             # only missing ones can be added in place; an extra one in the
-            # mirror needs the rewrite (its reconciliations are redone)
+            # mirror is removed by redoing the mirror's matches (MATCHES)
             diffs.append(self._diff(
                 'reconciliation', _("Reconciled with"),
                 ', '.join(sorted(counterparts(source).mapped('name'))) or _("nothing"),
@@ -296,6 +296,14 @@ class NvMirrorChecker(models.AbstractModel):
         ('lines', 'partner'), ('lines', 'analytic'), ('lines', 'date_maturity'),
         ('payment', 'partner'), ('payment', 'memo'),
         ('reconciliation', 'missing'),
+    }
+
+    # (group, key) of the differences in the matches only (a wrong amount, a
+    # match the document does not have): fixed by redoing the matches of the
+    # mirror (nv.sync.engine.repair_match_amounts), the mirror itself stays
+    MATCHES = {
+        ('reconciliation', 'amount'),
+        ('reconciliation', 'extra'),
     }
 
     def _due_lines(self, move):
@@ -358,13 +366,21 @@ class NvMirrorChecker(models.AbstractModel):
     @api.model
     def classify(self, source, diffs):
         """(fix, reason) for a document and its differences, fix being
-        'ok' (nothing to do), 'light' (fixed in place), 'rewrite' (the mirror
-        is rebuilt from the document) or 'cannot'. The strongest one any of
-        its differences needs applies to the whole document."""
+        'ok' (nothing to do), 'light' (fixed in place), 'matches' (its
+        matches in the official company are redone, then fixed in place),
+        'rewrite' (the mirror is rebuilt from the document) or 'cannot'. The
+        strongest one any of its differences needs applies to the whole
+        document."""
         if not diffs:
             return 'ok', False
         source = source.sudo()
         mirror = source.nv_mirror_move_id
+        is_match = lambda d: (d['group'], d['key']) in self.MATCHES  # noqa: E731
+        if mirror and mirror.state == 'posted' and source.state == 'posted' \
+                and any(map(is_match, diffs)) \
+                and all(is_match(d) or self._is_light(source, mirror, d) for d in diffs):
+            # only matches change (no entry): hashes and lock dates do not stop it
+            return 'matches', False
         light = all(self._is_light(source, mirror, d) for d in diffs)
         fix = 'light' if light else 'rewrite'
         if fix == 'rewrite' and source.state != 'posted':

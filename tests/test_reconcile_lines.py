@@ -231,4 +231,25 @@ class TestReconcileLines(DualBookkeepingCommon):
         diffs = self.env["nv.mirror.checker"].compare(pay_1.move_id)
         self.assertIn(("reconciliation", "amount"), [(d["group"], d["key"]) for d in diffs])
         fix, _reason = self.env["nv.mirror.checker"].classify(pay_1.move_id, diffs)
-        self.assertEqual(fix, "rewrite")
+        self.assertEqual(fix, "matches")
+
+    def test_fix_matches_redoes_the_amounts(self):
+        """Fix Matches on the payment whose copy took too much: its matches
+        and those of the entry it freed (B's payment) are copied again for
+        the matched amounts; nothing else differs."""
+        opening, pay_1, pay_2 = self._split_payments()
+        mirror = self._mirror(opening)
+        (mirror.line_ids.matched_debit_ids | mirror.line_ids.matched_credit_ids).sudo().unlink()
+        official_env = self.env(context=dict(self.env.context, allowed_company_ids=self.official.ids))
+        m_a, m_b = self._line(mirror, self.partner_a), self._line(mirror, self.partner_b)
+        m_1 = self._line(self._mirror(pay_1.move_id), self.partner_a)
+        (m_b | m_1).with_env(official_env).sudo().reconcile()  # 50 instead of 20
+        (m_a | m_1).with_env(official_env).sudo().reconcile()  # the 70 left
+
+        results = self.env["nv.sync.engine"].sudo().repair_match_amounts(pay_1.move_id)
+        self.assertEqual(results[pay_1.move_id.id]["not_copied"], [])
+        self.assertEqual(self._mirror_state(opening, pay_1, pay_2), {
+            "A-1": 100.0, "B-1": 20.0, "B-2": 30.0, "open B": 0.0, "open 1": 0.0, "open 2": 0.0})
+        checker = self.env["nv.mirror.checker"]
+        for move in (opening, pay_1.move_id, pay_2.move_id):
+            self.assertEqual(checker.compare(move), [], move.name)

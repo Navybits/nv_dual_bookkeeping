@@ -1,8 +1,11 @@
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError
 
+FIXABLE = ('light', 'matches', 'rewrite')
+
 FIX_SELECTION = [
     ('light', 'Light (in place)'),
+    ('matches', 'Fix Matches'),
     ('rewrite', 'Rewrite'),
     ('cannot', 'Cannot fix'),
 ]
@@ -45,7 +48,7 @@ class NvMirrorCheckWizard(models.TransientModel):
             open_docs = wizard.doc_ids.filtered(lambda d: d.state != 'fixed')
             wizard.document_count = len(open_docs)
             wizard.selected_count = len(open_docs.filtered(
-                lambda d: d.selected and d.fix in ('light', 'rewrite')))
+                lambda d: d.selected and d.fix in FIXABLE))
 
     @api.model
     def default_get(self, fields_list):
@@ -96,7 +99,7 @@ class NvMirrorCheckWizard(models.TransientModel):
             'fix': fix,
             'reason': reason,
             # a rewrite is always an explicit choice
-            'selected': fix == 'light',
+            'selected': fix in ('light', 'matches'),
             'state': 'to_fix',
             'line_ids': [fields.Command.create({
                 'group': diff['group'],
@@ -127,12 +130,25 @@ class NvMirrorCheckWizard(models.TransientModel):
             raise UserError(_("Only members of Dual Bookkeeping Mirror Repair can fix mirrors."))
         engine = self.env['nv.sync.engine']
         docs = self.doc_ids.filtered(
-            lambda d: d.selected and d.state != 'fixed' and d.fix in ('light', 'rewrite'))
+            lambda d: d.selected and d.state != 'fixed' and d.fix in FIXABLE)
+        # Fix Matches: the matches of all ticked documents are redone
+        # together - a wrong copy of one document can hold what the copy of
+        # another needs (a payment that paid a whole line instead of part)
+        match_docs = docs.filtered(lambda d: d.fix == 'matches')
+        not_copied = {}
+        if match_docs:
+            try:
+                with self.env.cr.savepoint():
+                    results = engine.repair_match_amounts(match_docs.source_move_id.sudo())
+                not_copied = {key: res['not_copied'] for key, res in results.items()}
+            except Exception as e:  # noqa: BLE001 - reported on the rows
+                match_docs.write({'state': 'error', 'message': str(e)})
+                docs -= match_docs
         for doc in docs:
             source = doc.source_move_id.sudo()
             try:
                 with self.env.cr.savepoint():
-                    engine.repair_mirror(source, doc.fix)
+                    engine.with_context(matches_done=True).repair_mirror(source, doc.fix)
             except Exception as e:  # noqa: BLE001 - reported on the row
                 doc.write({'state': 'error', 'message': str(e)})
                 continue
@@ -142,11 +158,10 @@ class NvMirrorCheckWizard(models.TransientModel):
                            'mirror_move_id': source.nv_mirror_move_id.id})
                 continue
             doc.line_ids.unlink()
-            doc.write({
-                **vals,
-                'state': 'error',
-                'message': _("Still %s difference(s) after the fix.", len(vals['line_ids'])),
-            })
+            message = _("Still %s difference(s) after the fix.", len(vals['line_ids']))
+            if not_copied.get(source.id):
+                message += ' ' + _("Not copied: %s", '; '.join(not_copied[source.id]))
+            doc.write({**vals, 'state': 'error', 'message': message})
         return self._reopen()
 
     def _reopen(self):
@@ -169,7 +184,7 @@ class NvMirrorCheckWizardDoc(models.TransientModel):
     selected = fields.Boolean(string='Fix')
     source_move_id = fields.Many2one('account.move', string='Document', readonly=True)
     mirror_move_id = fields.Many2one('account.move', string='Mirror', readonly=True)
-    difference_count = fields.Integer(string='Differences', compute='_compute_difference_count')
+    difference_count = fields.Integer(string='Number of Differences', compute='_compute_difference_count')
     fix = fields.Selection(FIX_SELECTION, string='Suggested Fix', readonly=True)
     reason = fields.Char(string='Why Not', readonly=True)
     state = fields.Selection(
