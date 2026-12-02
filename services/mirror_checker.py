@@ -260,6 +260,28 @@ class NvMirrorChecker(models.AbstractModel):
                 ', '.join(sorted(actual.mapped('name'))) or _("nothing"),
                 key='missing' if not (actual - expected) else 'extra'))
 
+        # the same documents, matched for the same amounts: a payment that
+        # paid part of a line in the operating company must pay the same part
+        # of its copy (not all of it, leaving another payment unmatched)
+        def amounts(move, other_key):
+            result = {}
+            for partial in move.line_ids.matched_debit_ids | move.line_ids.matched_credit_ids:
+                other = (partial.debit_move_id | partial.credit_move_id).move_id - move
+                if not other or other.exchange_diff_partial_ids:
+                    continue
+                key = other_key(other)
+                if key:
+                    result[key] = result.get(key, 0.0) + partial.amount
+            return result
+
+        source_amounts = amounts(source, lambda other: other.nv_mirror_move_id)
+        mirror_amounts = amounts(mirror, lambda other: other if other.is_mirror else False)
+        for other in sorted(expected & actual, key=lambda m: m.name or ''):
+            if not self._same_value(source_amounts.get(other, 0.0), mirror_amounts.get(other, 0.0)):
+                diffs.append(self._diff(
+                    'reconciliation', _("Amount reconciled with %s", other.name),
+                    source_amounts.get(other, 0.0), mirror_amounts.get(other, 0.0), key='amount'))
+
     # =========================================================================
     # Suggested fix
     # =========================================================================

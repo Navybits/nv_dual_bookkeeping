@@ -100,7 +100,9 @@ class NvSyncEngine(models.AbstractModel):
             ):
                 continue
             official_co = mirror.company_id
-            mirror = mirror.with_env(self._mirror_env(official_co))
+            # no chatter trace on the mirror for these edits
+            mirror = mirror.with_env(self._mirror_env(official_co)).with_context(
+                tracking_disable=True, mail_notrack=True)
             try:
                 move_vals, line_vals = self._posted_edit_vals(source, mirror, official_co)
             except Exception as e:
@@ -126,6 +128,9 @@ class NvSyncEngine(models.AbstractModel):
         creation order (the mirror's lines were created from the source's in
         that order) and only while their accounts still correspond."""
         move_vals = {}
+        # the reference (Bill Reference) can be edited on a posted document
+        if (source.ref or False) != (mirror.ref or False):
+            move_vals['ref'] = source.ref
         if source.is_invoice(include_receipts=True):
             if (
                 not source.invoice_payment_term_id
@@ -919,7 +924,8 @@ class NvSyncEngine(models.AbstractModel):
 
         self._reconcile_mirror_lines(
             mirror_debit_move, mirror_credit_move, official_co,
-            source_debit_line=debit_line, source_credit_line=credit_line)
+            source_debit_line=debit_line, source_credit_line=credit_line,
+            source_partial=partial_reconcile)
 
     def _do_reconcile_unsync(self, partial_reconcile):
         """
@@ -994,14 +1000,17 @@ class NvSyncEngine(models.AbstractModel):
                 if line == partial.debit_move_id:
                     self._reconcile_mirror_lines(
                         mirror_move, mirror_other, official_co,
-                        source_debit_line=line, source_credit_line=other_line)
+                        source_debit_line=line, source_credit_line=other_line,
+                        source_partial=partial)
                 else:
                     self._reconcile_mirror_lines(
                         mirror_other, mirror_move, official_co,
-                        source_debit_line=other_line, source_credit_line=line)
+                        source_debit_line=other_line, source_credit_line=line,
+                        source_partial=partial)
 
     def _reconcile_mirror_lines(self, mirror_debit_move, mirror_credit_move, official_co,
-                                source_debit_line=None, source_credit_line=None):
+                                source_debit_line=None, source_credit_line=None,
+                                source_partial=None):
         """
         Reconcile, in the official company, the copies of the two source
         lines that were reconciled (source_debit_line / source_credit_line):
@@ -1013,6 +1022,13 @@ class NvSyncEngine(models.AbstractModel):
 
         Without source lines (old callers): the first open receivable /
         payable line of each mirror.
+
+        source_partial (the match in the operating company): the copies are
+        matched for exactly its amount, never more. Odoo would match as much
+        as both copies have open: a payment that paid only part of a line
+        there (the rest of the line paid by another payment) paid the whole
+        copy, and the copies of its other matches - and of the other
+        payment's - found nothing left to match.
 
         Non-blocking: logs a warning and returns if lines cannot be found or
         if they are already fully reconciled.
@@ -1039,15 +1055,29 @@ class NvSyncEngine(models.AbstractModel):
             credit_line = self._get_reconcilable_line(mirror_credit_move, want_debit=False)
 
         if not debit_line or not credit_line:
-            _logger.debug(
+            # the copy of a match cannot be made: the copied line has nothing
+            # left open (another match took it), the Official Books differ
+            _log = _logger.warning if source_partial else _logger.debug
+            _log(
                 "nv_dual_bookkeeping: Mirror lines already reconciled or not found "
-                "(%s / %s). Skipping.",
+                "(%s / %s): the match of %s is not copied.",
                 mirror_debit_move.name, mirror_credit_move.name,
+                source_partial and '%s / %s (%s)' % (
+                    source_debit_line.move_id.name, source_credit_line.move_id.name, source_partial.amount),
             )
             return
 
+        lines = (debit_line | credit_line).sudo().with_company(official_co)
+        if source_partial and source_partial.company_currency_id == official_co.currency_id:
+            lines = lines.with_context(nv_mirror_partial_cap={
+                'debit_line_id': debit_line.id,
+                'credit_line_id': credit_line.id,
+                'amount': source_partial.amount,
+                'debit_amount_currency': source_partial.debit_amount_currency,
+                'credit_amount_currency': source_partial.credit_amount_currency,
+            })
         try:
-            (debit_line | credit_line).sudo().with_company(official_co).reconcile()
+            lines.reconcile()
             _logger.info(
                 "nv_dual_bookkeeping: Mirror reconciliation created in '%s' "
                 "between %s and %s.",

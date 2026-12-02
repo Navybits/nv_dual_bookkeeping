@@ -815,7 +815,7 @@ class AccountMove(models.Model):
         result = super().write(vals)
         if self.env.context.get('nv_check_entry_partners') and {'is_official', 'line_ids'} & set(vals):
             self._nv_check_entry_partners()
-        if {'invoice_date_due', 'line_ids', 'invoice_line_ids'} & set(vals):
+        if {'invoice_date_due', 'line_ids', 'invoice_line_ids', 'ref'} & set(vals):
             # editable on a posted document: nothing is reposted, so the
             # mirror is updated here
             self.env['nv.sync.engine'].sync_posted_edits(

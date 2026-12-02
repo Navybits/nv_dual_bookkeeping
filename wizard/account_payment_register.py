@@ -65,9 +65,9 @@ class AccountPaymentRegister(models.TransientModel):
                 source_moves = self.env['account.move.line'].browse(cmd[2]).move_id
 
         # Fallback: active_ids when active_model is explicitly account.move
-        if not source_moves and self._context.get('active_model') == 'account.move':
+        if not source_moves and self.env.context.get('active_model') == 'account.move':
             source_moves = self.env['account.move'].browse(
-                self._context.get('active_ids', [])
+                self.env.context.get('active_ids', [])
             ).exists()
 
         if source_moves:

@@ -149,3 +149,86 @@ class TestReconcileLines(DualBookkeepingCommon):
         # nothing left to repair
         self.assertEqual(
             self.env["nv.sync.engine"].relink_mirror_reconciliations(opening)[opening.name], (0, 0))
+
+    # ------------------------------------------------------------------
+    # Matched amounts: the copy of a match is for exactly its amount
+    # ------------------------------------------------------------------
+
+    def _partial(self, debit_line, credit_line):
+        return self.env["account.partial.reconcile"].sudo().search([
+            ("debit_move_id", "=", debit_line.id), ("credit_move_id", "=", credit_line.id)])
+
+    def _split_payments(self):
+        """A's payment of 120 pays A's line (100) and 20 of B's line; B's
+        payment of 30 pays the rest of B's line (as Stories' payments did on
+        the opening entry)."""
+        opening = self._opening()
+        line_a, line_b = self._line(opening, self.partner_a), self._line(opening, self.partner_b)
+        pay_1 = self._payment(amount=120.0, partner=self.partner_a)
+        pay_2 = self._payment(amount=30.0, partner=self.partner_b)
+        pay_1_line = self._line(pay_1.move_id, self.partner_a)
+        pay_2_line = self._line(pay_2.move_id, self.partner_b)
+        (line_a | pay_1_line).reconcile()
+        (line_b | pay_1_line).reconcile()
+        (line_b | pay_2_line).reconcile()
+        self.assertEqual(self._partial(line_b, pay_1_line).amount, 20.0)
+        self.assertEqual(self._partial(line_b, pay_2_line).amount, 30.0)
+        return opening, pay_1, pay_2
+
+    def _mirror_state(self, opening, pay_1, pay_2):
+        mirror, m1, m2 = self._mirror(opening), self._mirror(pay_1.move_id), self._mirror(pay_2.move_id)
+        m_a, m_b = self._line(mirror, self.partner_a), self._line(mirror, self.partner_b)
+        m_1, m_2 = self._line(m1, self.partner_a), self._line(m2, self.partner_b)
+        return {
+            "A-1": self._partial(m_a, m_1).amount,
+            "B-1": self._partial(m_b, m_1).amount,
+            "B-2": self._partial(m_b, m_2).amount,
+            "open B": m_b.amount_residual,
+            "open 1": m_1.amount_residual,
+            "open 2": m_2.amount_residual,
+        }
+
+    def test_partial_amounts_copied_exactly(self):
+        opening, pay_1, pay_2 = self._split_payments()
+        self.assertEqual(self._mirror_state(opening, pay_1, pay_2), {
+            "A-1": 100.0, "B-1": 20.0, "B-2": 30.0, "open B": 0.0, "open 1": 0.0, "open 2": 0.0})
+
+    def test_partial_amounts_copied_exactly_in_any_order(self):
+        """The copies made again in another order (a resync): B's line is not
+        paid in full by A's payment (it was: B's payment then found nothing)."""
+        opening, pay_1, pay_2 = self._split_payments()
+        mirror = self._mirror(opening)
+        (mirror.line_ids.matched_debit_ids | mirror.line_ids.matched_credit_ids).sudo().unlink()
+
+        engine = self.env["nv.sync.engine"].sudo()
+        line_a, line_b = self._line(opening, self.partner_a), self._line(opening, self.partner_b)
+        pay_1_line = self._line(pay_1.move_id, self.partner_a)
+        pay_2_line = self._line(pay_2.move_id, self.partner_b)
+        for debit, credit, payment in ((line_b, pay_1_line, pay_1), (line_a, pay_1_line, pay_1),
+                                       (line_b, pay_2_line, pay_2)):
+            engine._reconcile_mirror_lines(
+                mirror, self._mirror(payment.move_id), self.official,
+                source_debit_line=debit, source_credit_line=credit,
+                source_partial=self._partial(debit, credit))
+
+        self.assertEqual(self._mirror_state(opening, pay_1, pay_2), {
+            "A-1": 100.0, "B-1": 20.0, "B-2": 30.0, "open B": 0.0, "open 1": 0.0, "open 2": 0.0})
+        self.assertEqual(self.env["nv.mirror.checker"].compare(pay_1.move_id), [])
+
+    def test_check_reports_a_different_matched_amount(self):
+        """Copies made by the old code (as much as possible): Compare with
+        Mirror reports the amount, though the same documents are matched."""
+        opening, pay_1, pay_2 = self._split_payments()
+        mirror = self._mirror(opening)
+        (mirror.line_ids.matched_debit_ids | mirror.line_ids.matched_credit_ids).sudo().unlink()
+        official_env = self.env(context=dict(self.env.context, allowed_company_ids=self.official.ids))
+        m_a, m_b = self._line(mirror, self.partner_a), self._line(mirror, self.partner_b)
+        m_1 = self._line(self._mirror(pay_1.move_id), self.partner_a)
+        (m_b | m_1).with_env(official_env).sudo().reconcile()  # 50 instead of 20
+        (m_a | m_1).with_env(official_env).sudo().reconcile()  # the 70 left
+        self.assertEqual(self._partial(m_b, m_1).amount, 50.0)
+
+        diffs = self.env["nv.mirror.checker"].compare(pay_1.move_id)
+        self.assertIn(("reconciliation", "amount"), [(d["group"], d["key"]) for d in diffs])
+        fix, _reason = self.env["nv.mirror.checker"].classify(pay_1.move_id, diffs)
+        self.assertEqual(fix, "rewrite")
