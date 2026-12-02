@@ -394,6 +394,7 @@ class NvSyncEngine(models.AbstractModel):
         else:
             mirror_move = self._create_mirror_entry(source_move, official_co, official_journal)
         self._align_term_accounts(source_move, mirror_move, official_co)
+        self._align_tax_lines(source_move, mirror_move, official_co)
         source_sudo.write({'nv_mirror_move_id': mirror_move.id, 'nv_mirror_outdated': False})
         self._link_deferrals(source_move, mirror_move)
         self._post_mirror(mirror_move)
@@ -446,6 +447,50 @@ class NvSyncEngine(models.AbstractModel):
             lambda l: l.display_type == 'payment_term' and l.account_id != target)
         if terms:
             terms.with_context(skip_invoice_sync=True).write({'account_id': target.id})
+
+    def _align_tax_lines(self, source_move, mirror_move, official_co):
+        """Invoices / bills: each tax line of the mirror takes the amount of
+        the source's tax line (same tax, same account code). The mirror is
+        built from the invoice lines and Odoo computes its taxes: a tax amount
+        edited by hand on the source (e.g. a bill's VAT set to the supplier's
+        12.00 instead of the computed 12.14) was computed again in the mirror,
+        so its total and its payable line differed.
+
+        Written on the move, as a user edits a tax line on a draft: Odoo keeps
+        an edited tax line and the due lines follow it. Only when the tax lines
+        pair one to one (else left as Odoo computed them)."""
+        if not source_move.is_invoice(include_receipts=True) or mirror_move.state != 'draft':
+            return
+
+        def key(line, tax):
+            return (tax.name, round(tax.amount, 4), tax.amount_type,
+                    line.account_id.with_company(line.company_id).code)
+
+        source_lines = source_move.sudo().line_ids.filtered('tax_repartition_line_id')
+        mirror_lines = mirror_move.line_ids.filtered('tax_repartition_line_id')
+        if not source_lines or len(source_lines) != len(mirror_lines):
+            return
+        mirror_by_key = {}
+        for line in mirror_lines:
+            mirror_by_key.setdefault(key(line, line.tax_line_id), []).append(line)
+        source_by_key = {}
+        for line in source_lines:
+            tax = self._get_mirror_taxes(line.tax_line_id, official_co)
+            source_by_key.setdefault(key(line, tax), []).append(line)
+        if set(source_by_key) != set(mirror_by_key) or any(
+                len(source_by_key[k]) != 1 or len(mirror_by_key[k]) != 1 for k in source_by_key):
+            return
+        currency = mirror_move.currency_id
+        updates = []
+        for k, (source_line,) in source_by_key.items():
+            mirror_line = mirror_by_key[k][0]
+            if currency.compare_amounts(source_line.amount_currency, mirror_line.amount_currency):
+                updates.append(Command.update(mirror_line.id, {'amount_currency': source_line.amount_currency}))
+        if updates:
+            mirror_move.write({'line_ids': updates})
+            _logger.info(
+                "nv_dual_bookkeeping: tax amounts of %s copied to its mirror (edited by hand).",
+                source_move.name)
 
     def _post_mirror(self, mirror_move):
         """Payment mirrors are always posted; other mirrors when "Auto-post
