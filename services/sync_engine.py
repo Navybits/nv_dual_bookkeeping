@@ -258,9 +258,11 @@ class NvSyncEngine(models.AbstractModel):
         """
         Mirror a reconciliation from the main company to the official company.
         Called from account.partial.reconcile.create().  Non-blocking.
+        Run as superuser: the user who matches in the operating company may
+        not be allowed in the official company.
         """
         try:
-            self._do_reconcile_sync(partial_reconcile)
+            self.sudo()._do_reconcile_sync(partial_reconcile.sudo())
         except Exception as e:
             _logger.error(
                 "nv_dual_bookkeeping: Reconcile sync failed for partial id=%s: %s",
@@ -272,9 +274,11 @@ class NvSyncEngine(models.AbstractModel):
         """
         Remove the mirror reconciliation when the source is unreconciled.
         Called from account.partial.reconcile.unlink().  Non-blocking.
+        Run as superuser: the user who unmatches in the operating company may
+        not be allowed in the official company (the copy stayed matched).
         """
         try:
-            self._do_reconcile_unsync(partial_reconcile)
+            self.sudo()._do_reconcile_unsync(partial_reconcile.sudo())
         except Exception as e:
             _logger.error(
                 "nv_dual_bookkeeping: Reconcile unsync failed for partial id=%s: %s",
